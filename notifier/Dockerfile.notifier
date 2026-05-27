@@ -1,0 +1,15 @@
+# Base Python runtime for notifier service.
+FROM python:3.11-slim
+
+# Working directory for notifier app files.
+WORKDIR /app
+
+# Install notifier dependencies.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy notifier application code.
+COPY kafka_alerts_to_telegram.py .
+
+# Start notifier process.
+CMD ["python", "kafka_alerts_to_telegram.py"]

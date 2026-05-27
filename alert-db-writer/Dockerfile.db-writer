@@ -1,0 +1,15 @@
+# Base Python runtime for DB writer service.
+FROM python:3.11-slim
+
+# Working directory for DB writer app files.
+WORKDIR /app
+
+# Install DB writer dependencies.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy DB writer application code.
+COPY kafka_alerts_to_postgres.py .
+
+# Start DB writer process.
+CMD ["python", "kafka_alerts_to_postgres.py"]

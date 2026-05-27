@@ -1,0 +1,32 @@
+# ==========================================
+# STAGE 1: Build Java job
+# ==========================================
+# Use official Maven image with Java 17.
+FROM maven:3.9.6-eclipse-temurin-17 AS builder
+
+# Working directory inside build container.
+WORKDIR /app
+
+# Copy Maven descriptor first for better layer caching.
+COPY pom.xml .
+
+# Download dependencies up front (cached between builds).
+RUN mvn dependency:go-offline
+
+# Copy source code.
+COPY src ./src
+
+# Build shaded (fat) JAR.
+RUN mvn clean package -DskipTests
+
+# ==========================================
+# STAGE 2: Runtime image (Flink)
+# ==========================================
+# Use Flink runtime image compatible with built job.
+FROM flink:1.19.1-java17
+
+# Ensure user library directory exists.
+RUN mkdir -p /opt/flink/usrlib
+
+# Copy built job artifact from builder stage.
+COPY --from=builder /app/target/market-monitor-flink-1.0-SNAPSHOT.jar /opt/flink/usrlib/market-monitor-job.jar

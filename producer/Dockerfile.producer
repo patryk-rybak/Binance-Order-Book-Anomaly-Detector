@@ -1,0 +1,17 @@
+# Lightweight Python runtime image.
+FROM python:3.11-slim
+
+# Working directory inside the container.
+WORKDIR /app
+
+# Copy dependency manifest first to maximize Docker layer cache reuse.
+COPY requirements.txt .
+
+# Install Python dependencies without pip cache to keep image smaller.
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy producer application code.
+COPY binance_depth_to_kafka.py .
+
+# Container startup command.
+CMD ["python", "binance_depth_to_kafka.py"]

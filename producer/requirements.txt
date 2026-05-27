@@ -1,0 +1,4 @@
+# Kafka client used by the producer container.
+kafka-python-ng==2.2.2
+# WebSocket client used to subscribe to Binance streams.
+websockets==12.0

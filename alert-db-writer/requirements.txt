@@ -1,0 +1,4 @@
+# Kafka consumer used by DB writer.
+kafka-python-ng==2.2.2
+# PostgreSQL driver with bundled libpq binary.
+psycopg[binary]==3.2.9

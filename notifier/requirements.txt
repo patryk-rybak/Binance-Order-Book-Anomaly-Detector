@@ -1,0 +1,4 @@
+# Kafka consumer used to read anomaly alerts.
+kafka-python-ng==2.2.2
+# HTTP client used for Telegram Bot API calls.
+requests==2.32.3
