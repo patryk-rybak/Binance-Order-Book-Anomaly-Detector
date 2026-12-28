@@ -1,14 +1,16 @@
-import json
 import logging
 import os
 import signal
 import sys
 import time
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from kafka import KafkaConsumer
 import psycopg  # type: ignore[import-not-found]
+
+from mappers import AlertDtoMapper, AlertRowMapper
+from services import PersistAlertService
+from table_gateway import MarketAlertTableGateway
 
 
 # Consumes Kafka alerts and persists them in PostgreSQL.
@@ -19,68 +21,10 @@ logging.basicConfig(
 logger = logging.getLogger("alert-db-writer")
 
 
-INSERT_SQL = """
--- Idempotent insert: repeated alert ids are ignored.
-INSERT INTO market_alerts (
-    id,
-    symbol,
-    window_start,
-    window_end,
-    score,
-    suspicious_side,
-    notional_usdt,
-    description,
-    created_at
-) VALUES (
-    %(id)s,
-    %(symbol)s,
-    %(window_start)s,
-    %(window_end)s,
-    %(score)s,
-    %(suspicious_side)s,
-    %(notional_usdt)s,
-    %(description)s,
-    %(created_at)s
-)
-ON CONFLICT (id) DO NOTHING
-"""
-
-
 def env_or_default(name: str, default: str) -> str:
     # Read env var with fallback and trimmed value.
     value = os.getenv(name, default).strip()
     return value if value else default
-
-
-def parse_iso_datetime(value: str) -> datetime:
-    # Parse ISO timestamp and normalize UTC suffix when needed.
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def parse_alert(raw: Any) -> Dict[str, Any]:
-    # Convert raw Kafka message into a DB-ready dictionary.
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8")
-    if not isinstance(raw, str):
-        raise ValueError("Unsupported Kafka message type")
-
-    alert = json.loads(raw)
-    return {
-        "id": alert["id"],
-        "symbol": alert["symbol"],
-        "window_start": parse_iso_datetime(alert["windowStart"]),
-        "window_end": parse_iso_datetime(alert["windowEnd"]),
-        "score": float(alert["score"]),
-        "suspicious_side": alert.get("suspiciousSide", "ASK"),
-        "notional_usdt": float(alert["notionalUsdt"]),
-        "description": alert["description"],
-        "created_at": parse_iso_datetime(alert["createdAt"]),
-    }
 
 
 class App:
@@ -143,27 +87,17 @@ class App:
             autocommit=False,
         )
 
-    def _handle_message(self, raw: Any) -> None:
-        if self.conn is None:
-            raise RuntimeError("PostgreSQL connection is not initialized")
-
-        # Parse alert and persist a single row.
-        row = parse_alert(raw)
-        with self.conn.cursor() as cur:
-            cur.execute(INSERT_SQL, row)
-        self.conn.commit()
-        logger.info(
-            "Alert persisted id=%s symbol=%s score=%.4f",
-            row["id"],
-            row["symbol"],
-            row["score"],
-        )
-
     def run(self) -> None:
         # Main loop: reconnect on Kafka or PostgreSQL failures.
         while self.running:
             try:
                 self.conn = self._connect_postgres()
+                table_gateway = MarketAlertTableGateway(self.conn)
+                persist_service = PersistAlertService(
+                    AlertDtoMapper(),
+                    AlertRowMapper(),
+                    table_gateway,
+                )
                 self.consumer = self._connect_consumer()
                 logger.info("DB writer is running")
 
@@ -172,14 +106,8 @@ class App:
                         break
 
                     try:
-                        self._handle_message(message.value)
+                        persist_service.persist(message.value)
                     except Exception:
-                        # Roll back failed transaction before processing next message.
-                        if self.conn is not None:
-                            try:
-                                self.conn.rollback()
-                            except Exception:
-                                logger.exception("Failed to rollback transaction")
                         logger.exception("Failed to persist Kafka alert")
             except Exception:
                 if not self.running:

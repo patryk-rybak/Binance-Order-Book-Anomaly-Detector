@@ -1,13 +1,15 @@
-import json
 import logging
 import os
 import signal
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
-import requests
 from kafka import KafkaConsumer
+
+from gateways import build_telegram_gateway
+from mappers import AlertDtoMapper, TelegramMessageMapper
+from services import NotifyAlertService
 
 
 # Consumes Kafka alerts and sends them to Telegram Bot API.
@@ -32,65 +34,6 @@ def env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def parse_json(raw: Any) -> Dict[str, Any]:
-    # Kafka client returns bytes, convert to JSON dict.
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str):
-        return json.loads(raw)
-    raise ValueError("Unsupported message type")
-
-
-def format_alert_message(alert: Dict[str, Any]) -> str:
-    # Build human-readable Telegram message from alert payload.
-    symbol = alert.get("symbol", "UNKNOWN")
-    total = alert.get("totalAskVolume", "n/a")
-    threshold = alert.get("threshold", "n/a")
-    window_start = alert.get("windowStart", "n/a")
-    window_end = alert.get("windowEnd", "n/a")
-    description = alert.get("description", "No description")
-
-    return (
-        "[ALERT] Binance order book anomaly\n"
-        f"Symbol: {symbol}\n"
-        f"Ask volume: {total}\n"
-        f"Threshold: {threshold}\n"
-        f"Window: {window_start} -> {window_end}\n"
-        f"Description: {description}"
-    )
-
-
-class TelegramClient:
-    def __init__(self, token: str, chat_id: str, timeout_sec: float) -> None:
-        # Keep safe no-op mode when token/chat id placeholders are used.
-        self.enabled = token != "CHANGE_ME" and chat_id != "CHANGE_ME"
-        self.chat_id = chat_id
-        self.timeout_sec = timeout_sec
-        self.url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-    def send(self, message: str) -> bool:
-        if not self.enabled:
-            logger.warning("Telegram disabled: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
-            logger.info("Alert payload: %s", message)
-            return False
-
-        # Telegram sendMessage endpoint.
-        response = requests.post(
-            self.url,
-            json={
-                "chat_id": self.chat_id,
-                "text": message,
-                "disable_web_page_preview": True,
-            },
-            timeout=self.timeout_sec,
-        )
-
-        if response.status_code >= 400:
-            raise RuntimeError(f"Telegram API error {response.status_code}: {response.text}")
-
-        return True
-
-
 class App:
     def __init__(self) -> None:
         self.running = True
@@ -104,7 +47,17 @@ class App:
         token = env_or_default("TELEGRAM_BOT_TOKEN", "CHANGE_ME")
         chat_id = env_or_default("TELEGRAM_CHAT_ID", "CHANGE_ME")
         timeout_sec = float(env_or_default("TELEGRAM_HTTP_TIMEOUT_SEC", "10"))
-        self.telegram = TelegramClient(token, chat_id, timeout_sec)
+        telegram_gateway = build_telegram_gateway(
+            self.telegram_enabled,
+            token,
+            chat_id,
+            timeout_sec,
+        )
+        self.notify_service = NotifyAlertService(
+            AlertDtoMapper(),
+            TelegramMessageMapper(),
+            telegram_gateway,
+        )
 
         self.consumer: Optional[KafkaConsumer] = None
 
@@ -145,15 +98,7 @@ class App:
                         break
 
                     try:
-                        alert = parse_json(message.value)
-                        telegram_message = format_alert_message(alert)
-
-                        if self.telegram_enabled:
-                            sent = self.telegram.send(telegram_message)
-                            if sent:
-                                logger.info("Alert sent to Telegram for symbol=%s", alert.get("symbol", "UNKNOWN"))
-                        else:
-                            logger.info("Notifier log-only mode: %s", telegram_message)
+                        self.notify_service.notify(message.value)
                     except Exception:
                         logger.exception("Failed to process alert message")
             except Exception:

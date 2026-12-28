@@ -10,8 +10,8 @@ COPY requirements.txt .
 # Install Python dependencies without pip cache to keep image smaller.
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy producer application code.
-COPY binance_depth_to_kafka.py .
+# Copy producer application modules.
+COPY *.py .
 
 # Container startup command.
 CMD ["python", "binance_depth_to_kafka.py"]

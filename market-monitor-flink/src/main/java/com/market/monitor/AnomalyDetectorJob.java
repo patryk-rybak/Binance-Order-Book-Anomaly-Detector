@@ -1,8 +1,12 @@
 package com.market.monitor;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.market.monitor.domain.AlertThreshold;
+import com.market.monitor.domain.AskVolume;
+import com.market.monitor.domain.Symbol;
+import com.market.monitor.mapper.AlertDtoMapper;
+import com.market.monitor.mapper.AskVolumeMapper;
+import com.market.monitor.mapper.DepthUpdateMessageMapper;
+import com.market.monitor.service.AlertEvaluator;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.functions.ReduceFunction;
@@ -24,17 +28,16 @@ import org.apache.flink.util.Collector;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.UUID;
+import java.util.Optional;
 
 // Reads depth updates from Kafka, aggregates ASK volume in time windows,
 // and publishes anomaly alerts back to Kafka.
 public class AnomalyDetectorJob {
 
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     // Alert threshold for aggregated ASK volume per symbol/window.
-    private static final double ALERT_THRESHOLD = readDoubleEnv("ALERT_THRESHOLD", 100.0);
+    private static final AlertThreshold ALERT_THRESHOLD = readThresholdEnv("ALERT_THRESHOLD", 100.0);
     // Tumbling window size used for aggregation.
-    private static final int ALERT_WINDOW_SECONDS = readIntEnv("ALERT_WINDOW_SECONDS", 5);
+    private static final int ALERT_WINDOW_SECONDS = readPositiveIntEnv("ALERT_WINDOW_SECONDS", 5);
 
     // Kafka runtime configuration.
     private static final String KAFKA_BOOTSTRAP_SERVERS = envOrDefault("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092");
@@ -71,7 +74,7 @@ public class AnomalyDetectorJob {
         DataStream<Tuple2<String, String>> alertStream = extractedAsks
                 .keyBy(new SymbolKeySelector())
                 .window(TumblingProcessingTimeWindows.of(Duration.ofSeconds(ALERT_WINDOW_SECONDS)))
-                .reduce(new SumAskVolumeReduceFunction(), new AlertWindowFunction(ALERT_THRESHOLD, ALERT_WINDOW_SECONDS));
+                .reduce(new SumAskVolumeReduceFunction(), new AlertWindowFunction(ALERT_THRESHOLD));
 
         // Kafka sink that writes alert JSON to anomaly topic.
         KafkaSink<Tuple2<String, String>> alertSink = KafkaSink.<Tuple2<String, String>>builder()
@@ -95,35 +98,15 @@ public class AnomalyDetectorJob {
     }
 
     private static final class ParseAskVolumeFlatMapFunction implements FlatMapFunction<String, Tuple2<String, Double>> {
+        private final DepthUpdateMessageMapper messageMapper = new DepthUpdateMessageMapper();
+        private final AskVolumeMapper askVolumeMapper = new AskVolumeMapper();
+
         @Override
         public void flatMap(String jsonString, Collector<Tuple2<String, Double>> out) {
-            try {
-                JsonNode node = OBJECT_MAPPER.readTree(jsonString);
-                JsonNode symbolNode = node.get("symbol");
-                JsonNode asksNode = node.get("asks");
-                // Skip malformed or incomplete messages.
-                if (symbolNode == null || symbolNode.asText().isBlank() || asksNode == null || !asksNode.isArray()) {
-                    return;
-                }
-
-                double eventAskVolume = 0.0;
-                for (JsonNode ask : asksNode) {
-                    // Every ask level should look like [price, qty].
-                    if (ask == null || !ask.isArray() || ask.size() < 2) {
-                        continue;
-                    }
-                    try {
-                        // Sum only quantity field for this MVP detector.
-                        eventAskVolume += Double.parseDouble(ask.get(1).asText());
-                    } catch (NumberFormatException ignored) {
-                        // Ignore malformed numeric values and continue.
-                    }
-                }
-
-                out.collect(Tuple2.of(symbolNode.asText(), eventAskVolume));
-            } catch (Exception ignored) {
-                // Ignore malformed JSON records and continue stream processing.
-            }
+            // Parse the Kafka message into a DTO, then map its asks to an ASK volume.
+            messageMapper.fromJson(jsonString)
+                    .flatMap(askVolumeMapper::toSymbolVolume)
+                    .ifPresent(out::collect);
         }
     }
 
@@ -144,12 +127,12 @@ public class AnomalyDetectorJob {
     }
 
     private static final class AlertWindowFunction extends ProcessWindowFunction<Tuple2<String, Double>, Tuple2<String, String>, String, TimeWindow> {
-        private final double threshold;
-        private final int windowSeconds;
+        private final AlertThreshold threshold;
+        private final AlertEvaluator evaluator = new AlertEvaluator();
+        private final AlertDtoMapper alertDtoMapper = new AlertDtoMapper();
 
-        private AlertWindowFunction(double threshold, int windowSeconds) {
+        private AlertWindowFunction(AlertThreshold threshold) {
             this.threshold = threshold;
-            this.windowSeconds = windowSeconds;
         }
 
         @Override
@@ -161,27 +144,42 @@ public class AnomalyDetectorJob {
         ) throws Exception {
             // Reduce guarantees a single aggregated element per window key.
             Tuple2<String, Double> aggregated = elements.iterator().next();
-            if (aggregated.f1 <= threshold) {
+
+            Symbol symbolValue = new Symbol(symbol);
+            TimeWindow window = context.window();
+            com.market.monitor.domain.TimeWindow timeWindow = new com.market.monitor.domain.TimeWindow(
+                    Instant.ofEpochMilli(window.getStart()),
+                    Instant.ofEpochMilli(window.getEnd())
+            );
+
+            AskVolume askVolume;
+            try {
+                askVolume = new AskVolume(aggregated.f1);
+            } catch (IllegalArgumentException ignored) {
                 return;
             }
 
-            // Build alert payload expected by notifier and DB writer.
-            ObjectNode alertNode = OBJECT_MAPPER.createObjectNode();
-            alertNode.put("id", UUID.randomUUID().toString());
-            alertNode.put("symbol", symbol);
-            alertNode.put("windowStart", Instant.ofEpochMilli(context.window().getStart()).toString());
-            alertNode.put("windowEnd", Instant.ofEpochMilli(context.window().getEnd()).toString());
-            alertNode.put("totalAskVolume", aggregated.f1);
-            alertNode.put("notionalUsdt", aggregated.f1);
-            alertNode.put("threshold", threshold);
-            alertNode.put("suspiciousSide", "ASK");
-            alertNode.put("score", threshold > 0 ? aggregated.f1 / threshold : 0.0);
-            alertNode.put("description", String.format("High ask volume on %s in %ds window", symbol, windowSeconds));
-            alertNode.put("createdAt", Instant.now().toString());
+            Optional<String> alertJson = evaluator
+                    .evaluate(symbolValue, timeWindow, askVolume, threshold)
+                    .map(alertDtoMapper::toDto)
+                    .map(alertDtoMapper::toJson);
 
             // Key by symbol and send JSON as string.
-            out.collect(Tuple2.of(symbol, OBJECT_MAPPER.writeValueAsString(alertNode)));
+            alertJson.ifPresent(json -> out.collect(Tuple2.of(symbolValue.value(), json)));
         }
+    }
+
+    private static AlertThreshold readThresholdEnv(String key, double fallback) {
+        double value = readDoubleEnv(key, fallback);
+        if (!Double.isFinite(value) || value <= 0.0) {
+            return new AlertThreshold(fallback);
+        }
+        return new AlertThreshold(value);
+    }
+
+    private static int readPositiveIntEnv(String key, int fallback) {
+        int value = readIntEnv(key, fallback);
+        return value > 0 ? value : fallback;
     }
 
     private static String envOrDefault(String key, String fallback) {

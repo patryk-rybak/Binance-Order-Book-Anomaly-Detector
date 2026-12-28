@@ -8,8 +8,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy notifier application code.
-COPY kafka_alerts_to_telegram.py .
+# Copy notifier application modules.
+COPY *.py .
 
 # Start notifier process.
 CMD ["python", "kafka_alerts_to_telegram.py"]

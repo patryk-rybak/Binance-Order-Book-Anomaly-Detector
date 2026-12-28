@@ -8,8 +8,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy DB writer application code.
-COPY kafka_alerts_to_postgres.py .
+# Copy DB writer application modules.
+COPY *.py .
 
 # Start DB writer process.
 CMD ["python", "kafka_alerts_to_postgres.py"]
